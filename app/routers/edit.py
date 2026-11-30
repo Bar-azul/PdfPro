@@ -80,6 +80,80 @@ async def add_watermark(
 
 # ── Digital Signature ──────────────────────────────────────────────────────────
 
+_MAX_PLACEMENTS = 50
+
+
+def _parse_placements(raw: str) -> list[dict]:
+    """Validate the JSON list of signature boxes sent by the page preview."""
+    import json
+    from fastapi import HTTPException
+    try:
+        items = json.loads(raw)
+        assert isinstance(items, list) and 1 <= len(items) <= _MAX_PLACEMENTS
+        out = []
+        for it in items:
+            b = {"page": int(it["page"])}
+            for k in ("x", "y", "w", "h"):
+                b[k] = float(it[k])
+            assert b["page"] >= 1 and 0 <= b["x"] <= 1 and 0 <= b["y"] <= 1
+            assert 0.03 <= b["w"] <= 0.9 and 0.01 <= b["h"] <= 0.5
+            out.append(b)
+        return out
+    except (ValueError, KeyError, TypeError, AssertionError):
+        raise HTTPException(400, detail="Invalid signature placements")
+
+
+def _draw_signature(pg, img_bytes: bytes | None, text: str, add_date: bool,
+                    x: float, y: float, w: float | None, h: float | None) -> None:
+    """
+    One signature on one page. x/y (and w/h when given) are fractions of the page as
+    the user sees it in the preview; the default box is 25% of the page wide and 50pt
+    (drawn) or 40pt (typed) tall. The typed name and the date scale with the box.
+    """
+    import fitz
+    r = pg.rect  # visual size
+    sig_w = r.width * (w if w else 0.25)
+    sig_h = r.height * h if h else (50 if img_bytes else 40)
+    scale = sig_h / (50 if img_bytes else 40)
+    # keep the whole box (and the date line) inside the page
+    sig_x = min(max(r.width * x, 10), max(10, r.width - sig_w - 10))
+    sig_y = min(max(r.height * y, 10), max(10, r.height - sig_h - 20 * scale))
+    to_pdf = pg.derotation_matrix
+    turn = pg.rotation  # content must turn with the page to look upright
+
+    def place(rect: "fitz.Rect") -> "fitz.Rect":
+        return (rect * to_pdf).normalize()
+
+    rect = fitz.Rect(sig_x, sig_y, sig_x + sig_w, sig_y + sig_h)
+    if img_bytes:
+        # Drawn signature: placed as-is, no frame, like ink on paper
+        try:
+            pg.insert_image(place(rect), stream=img_bytes, keep_proportion=True,
+                            overlay=True, rotate=turn)
+        except Exception:
+            raise ValueError("bad_image")
+    else:
+        pg.draw_rect(place(rect), color=(0, 0, 0.6), width=0.5)
+        # insert_htmlbox handles Hebrew/Arabic fonts and RTL order
+        # (insert_text's built-in font has no Hebrew glyphs and renders dots).
+        import html as _html
+        pg.insert_htmlbox(
+            place(fitz.Rect(sig_x + 4, sig_y + 2, sig_x + sig_w - 4, sig_y + sig_h - 2)),
+            f'<div dir="auto" style="font-size:{18 * scale:.1f}px;color:#0000b3;text-align:center">'
+            f'{_html.escape(text, quote=False)}</div>',
+            rotate=turn,
+        )
+    if add_date:
+        from datetime import datetime
+        pg.insert_text(
+            fitz.Point(sig_x + 6 * scale, sig_y + sig_h + 12 * scale) * to_pdf,
+            datetime.now().strftime("%d/%m/%Y"),
+            fontsize=8 * scale,
+            color=(0.4, 0.4, 0.4),
+            rotate=turn,
+        )
+
+
 @router.post("/sign", response_model=FileResult, summary="Add a digital signature")
 @limiter.limit("20/hour")
 async def sign_pdf(
@@ -91,6 +165,11 @@ async def sign_pdf(
     y: float = Form(default=0.85, description="Vertical position of the box's top edge (0.0–1.0)"),
     page: int = Form(default=-1, description="Page number (1-based). -1 = last page."),
     add_date: bool = Form(default=True, description="Print today's date under the signature"),
+    placements: str | None = Form(
+        default=None,
+        description='Several signatures: JSON list of {"page": 1-based, "x", "y", "w", "h"} as fractions '
+                    "of the page (top-left corner, width, height). Overrides page/x/y.",
+    ),
     user: dict | None = Depends(get_optional_user),
 ):
     """Add a visible signature to a PDF page: a drawn signature image, or a typed name."""
@@ -101,6 +180,7 @@ async def sign_pdf(
     text = (signature_text or "").strip()
     if signature_image is None and not text:
         raise HTTPException(400, detail="Provide signature_image or signature_text")
+    boxes = _parse_placements(placements) if placements else None
 
     data = await validate_upload(file, allowed_mimes=PDF_ONLY, is_pro=_is_pro(user))
     img_bytes = None
@@ -111,55 +191,14 @@ async def sign_pdf(
     def _sign(pdf_path: Path) -> Path:
         from ..services.pdf_service import _temp_pdf
         with fitz.open(pdf_path) as doc:
-            page_idx = (doc.page_count - 1) if page == -1 else (page - 1)
-            page_idx = max(0, min(page_idx, doc.page_count - 1))
-            pg = doc[page_idx]
-
-            # Work in the page as the user sees it (x/y come from the preview), then map
-            # into PDF space: on pages with /Rotate the stored coordinates are turned.
-            r = pg.rect  # visual size
-            sig_w = r.width * 0.25
-            sig_h = 50 if img_bytes else 40
-            # keep the whole box (and the date line) inside the page
-            sig_x = min(max(r.width * x, 10), r.width - sig_w - 10)
-            sig_y = min(max(r.height * y, 10), r.height - sig_h - 20)
-            to_pdf = pg.derotation_matrix
-            turn = pg.rotation  # content must turn with the page to look upright
-
-            def place(rect: "fitz.Rect") -> "fitz.Rect":
-                return (rect * to_pdf).normalize()
-
-            rect = fitz.Rect(sig_x, sig_y, sig_x + sig_w, sig_y + sig_h)
-
-            if img_bytes:
-                # Drawn signature: placed as-is, no frame, like ink on paper
-                try:
-                    pg.insert_image(place(rect), stream=img_bytes, keep_proportion=True,
-                                    overlay=True, rotate=turn)
-                except Exception:
-                    raise ValueError("bad_image")
+            if boxes is None:
+                # one signature: default size, page/x/y from the selects
+                page_idx = (doc.page_count - 1) if page == -1 else (page - 1)
+                todo = [(max(0, min(page_idx, doc.page_count - 1)), x, y, None, None)]
             else:
-                pg.draw_rect(place(rect), color=(0, 0, 0.6), width=0.5)
-                # insert_htmlbox handles Hebrew/Arabic fonts and RTL order
-                # (insert_text's built-in font has no Hebrew glyphs and renders dots).
-                import html as _html
-                pg.insert_htmlbox(
-                    place(fitz.Rect(sig_x + 4, sig_y + 2, sig_x + sig_w - 4, sig_y + sig_h - 2)),
-                    f'<div dir="auto" style="font-size:18px;color:#0000b3;text-align:center">'
-                    f'{_html.escape(text, quote=False)}</div>',
-                    rotate=turn,
-                )
-
-            if add_date:
-                from datetime import datetime
-                pg.insert_text(
-                    fitz.Point(sig_x + 6, sig_y + sig_h + 12) * to_pdf,
-                    datetime.now().strftime("%d/%m/%Y"),
-                    fontsize=8,
-                    color=(0.4, 0.4, 0.4),
-                    rotate=turn,
-                )
-
+                todo = [(min(b["page"], doc.page_count) - 1, b["x"], b["y"], b["w"], b["h"]) for b in boxes]
+            for page_idx, bx, by, bw, bh in todo:
+                _draw_signature(doc[page_idx], img_bytes, text, add_date, bx, by, bw, bh)
             out = _temp_pdf("signed")
             doc.save(out, deflate=True)
         return out
