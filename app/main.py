@@ -142,10 +142,15 @@ async def validation_exception_handler(request, exc):
 # ── Global exception handler ──────────────────────────────────────────────────
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
-    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    logger.error(f"Unhandled exception on {request.method} {request.url.path}: {exc}", exc_info=True)
+    # This handler runs in Starlette's outermost ServerErrorMiddleware, outside
+    # CORSMiddleware, so its response gets no CORS headers: the browser then hides it
+    # and the site sees a dropped connection ("network") instead of a server error.
+    # That is how an OCR crash on 6/12 showed up. allow_origins is "*", same here.
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error. Please try again later.", "code": "server_error"},
+        headers={"Access-Control-Allow-Origin": "*"},
     )
 
 from fastapi.responses import HTMLResponse
