@@ -361,11 +361,28 @@ class PDFService:
         texts: list[str],
         case_sensitive: bool = False,
         pages: list[int] | None = None,
-    ) -> Path:
-        """Black-out all occurrences of the given text strings."""
+    ) -> tuple[Path, int]:
+        """
+        Black-out all occurrences of the given text strings.
+        Returns the output and how many occurrences were blacked out. Nothing found is
+        an error, not a "redacted" copy of the original: a user who trusts that file and
+        sends it on would leak exactly what they meant to hide. A PDF without text
+        (a scan) gets its own error, pointing to OCR.
+        """
+        from ..utils.errors import ApiError
         t0 = time.time()
         # search_for() is case-insensitive; for case-sensitive requests keep only exact hits.
-        total_redactions = 0
+        total = 0
+        has_text = False
+
+        def occurrences(rects) -> int:
+            """Hits on one line that touch are one occurrence (Hebrew comes back a box per letter)."""
+            n, last = 0, None
+            for r in sorted(rects, key=lambda r: (round(r.y0), r.x0)):
+                if last is None or abs(r.y0 - last.y0) > 2 or r.x0 - last.x1 > 0.6 * r.height:
+                    n += 1
+                last = r
+            return n
 
         with fitz.open(pdf_path) as doc:
             target = [p - 1 for p in pages] if pages else range(doc.page_count)
@@ -373,6 +390,8 @@ class PDFService:
                 progress.update(k - 1, len(target), "pages")
                 if 0 <= i < doc.page_count:
                     page = doc[i]
+                    if not has_text and page.get_text("text").strip():
+                        has_text = True
                     for text in texts:
                         rects = page.search_for(text, quads=False)
                         if case_sensitive:
@@ -386,15 +405,24 @@ class PDFService:
                             rects = [r for r in rects if not _wrong_case(r)]
                         for rect in rects:
                             page.add_redact_annot(rect, fill=(0, 0, 0))
-                            total_redactions += 1
+                        total += occurrences(rects)
                     page.apply_redactions()
+
+            if total == 0:
+                if not has_text:
+                    raise ApiError(422, "redact_no_text",
+                                   "This PDF has no searchable text (it looks like a scan), so nothing was "
+                                   "blacked out. Run it through OCR first, then redact.")
+                raise ApiError(422, "redact_not_found",
+                               "None of the words or numbers you entered appear in this PDF, so nothing "
+                               "was blacked out. Check the spelling and enter them exactly as written.")
 
             progress.stage("saving")
             out = _temp_pdf("redacted")
             doc.save(out, deflate=True)
 
-        logger.info(f"Redacted {total_redactions} occurrences in {_ms(t0)}ms")
-        return out
+        logger.info(f"Redacted {total} occurrences in {_ms(t0)}ms")
+        return out, total
 
     # ── Metadata ───────────────────────────────────────────────────────────────
 
