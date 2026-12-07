@@ -232,7 +232,8 @@ def _to_docx(segments, title) -> Path:
         stamp = p.add_run(f"[{_fmt(start, '.')[:8]}]  ")
         stamp.font.size = Pt(9)
         stamp.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
-        p.add_run(text)
+        from .ocr_service import xml_safe  # Whisper text could carry control characters too
+        p.add_run(xml_safe(text))
     doc.save(str(out))
     if any(_RTL.search(t) for _s, _e, t in segments):
         fix_rtl_docx(out)

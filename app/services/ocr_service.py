@@ -391,6 +391,18 @@ def _text_layer(img_w: int, img_h: int, data: dict, w_pt: float, h_pt: float):
     return layer
 
 
+# Characters XML 1.0 forbids (control characters other than tab/newline/CR, and the
+# two non-characters). Tesseract sometimes returns some of them (form feeds, stray
+# control codes from noisy scans), and python-docx/lxml refuses them: a 100-page OCR
+# to Word crashed at the very end with "All strings must be XML compatible" (6/12).
+_XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def xml_safe(text: str) -> str:
+    """Text that can go into a .docx: forbidden control characters removed."""
+    return _XML_BAD.sub("", text or "")
+
+
 class OCRService:
 
     @staticmethod
@@ -539,6 +551,7 @@ class OCRService:
 
         def add_par(text: str, size: int = 12, bold: bool = False):
             """Add one paragraph, set right-to-left when it contains Hebrew/Arabic."""
+            text = xml_safe(text)
             rtl = bool(_RTL_CHARS.search(text))
             para = doc.add_paragraph()
             if rtl:
