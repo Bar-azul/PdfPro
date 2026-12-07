@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Request, File, Form, UploadFile
 
 from ..middleware.rate_limit import limiter
-from ..models.schemas import FileResult
+from ..models.schemas import FileResult, RedactResult
 from .auth import get_optional_user
 from ..services.pdf_service import PDFService
 from ..services.storage_service import StorageService
@@ -272,7 +272,7 @@ async def unlock_pdf(
 
 # ── Redact ─────────────────────────────────────────────────────────────────────
 
-@router.post("/redact", response_model=FileResult, summary="Black out sensitive text")
+@router.post("/redact", response_model=RedactResult, summary="Black out sensitive text")
 @limiter.limit("20/hour")
 async def redact_pdf(
     request: Request,
@@ -289,12 +289,12 @@ async def redact_pdf(
 
     data = await validate_upload(file, allowed_mimes=PDF_ONLY, is_pro=_is_pro(user))
     upload_meta = await StorageService.save_upload(data, file.filename or "upload.pdf")
-    result_path = await asyncio.to_thread(
+    result_path, count = await asyncio.to_thread(
         PDFService.redact, upload_meta["path"], text_list, case_sensitive, page_list,
     )
     out_name = f"{Path(file.filename or 'redacted').stem}_redacted.pdf"
     output_meta = await StorageService.save_output(result_path, out_name)
-    return make_file_response(
+    return {**make_file_response(
         output_meta["file_id"], out_name, output_meta["download_url"],
         output_meta["size"], t0,
-    )
+    ), "redacted_count": count}

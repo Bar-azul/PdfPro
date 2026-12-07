@@ -20,6 +20,11 @@ class FileResult(BaseModel):
     processing_time_ms: int
 
 
+class RedactResult(FileResult):
+    """FileResult plus how many places were blacked out."""
+    redacted_count: int
+
+
 class CompressResult(FileResult):
     """FileResult plus how much the compression saved."""
     original_size_bytes: int
