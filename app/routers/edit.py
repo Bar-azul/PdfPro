@@ -215,6 +215,203 @@ async def sign_pdf(
     )
 
 
+# ── Fill & sign ────────────────────────────────────────────────────────────────
+
+# Hebrew in a sans face (MuPDF's own Hebrew fallback is a serif); Latin falls back to sans
+_FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+_FILL_CSS = ("@font-face {font-family: heb; src: url(FillSans.ttf);} "
+             "div {font-family: heb, sans-serif;}")
+
+
+def _htmlbox(pg, rect, html: str, rotate: int) -> None:
+    import fitz
+    try:
+        arch = fitz.Archive(str(_FONT_DIR))
+        pg.insert_htmlbox(rect, html, css=_FILL_CSS, archive=arch, rotate=rotate)
+    except Exception:
+        pg.insert_htmlbox(rect, html, rotate=rotate)
+
+_MAX_FILL_ITEMS = 300
+_FILL_TYPES = {"text", "check", "cross", "sig"}
+_TRUE = {"true", "on", "yes", "1"}
+
+
+def _parse_fill(items_raw: str, fields_raw: str) -> tuple[list[dict], dict]:
+    """Validate what the fill editor sends: boxes placed on pages, and values for the
+    form fields the file already has."""
+    import json
+    from fastapi import HTTPException
+    try:
+        items = json.loads(items_raw or "[]")
+        fields = json.loads(fields_raw or "{}")
+        assert isinstance(items, list) and len(items) <= _MAX_FILL_ITEMS
+        assert isinstance(fields, dict) and len(fields) <= 1000
+        out = []
+        for it in items:
+            t = str(it["type"])
+            assert t in _FILL_TYPES
+            b = {"type": t, "page": int(it["page"])}
+            for k in ("x", "y", "w", "h"):
+                b[k] = float(it[k])
+            assert b["page"] >= 1 and 0 <= b["x"] <= 1 and 0 <= b["y"] <= 1
+            assert 0.003 <= b["w"] <= 1 and 0.003 <= b["h"] <= 0.6
+            if t == "text":
+                b["text"] = str(it.get("text", ""))[:2000]
+                b["size"] = min(max(float(it.get("size", 11)), 4), 72)
+                if not b["text"].strip():
+                    continue
+            out.append(b)
+        clean = {}
+        for k, v in fields.items():
+            if isinstance(v, bool):
+                clean[str(k)] = v
+            else:
+                clean[str(k)] = str(v)[:2000]
+        return out, clean
+    except (ValueError, KeyError, TypeError, AssertionError):
+        raise HTTPException(400, detail="Invalid fill data")
+
+
+def _fill_fields(doc, fields: dict) -> int:
+    """Put values into the form's own fields. Checkboxes and radio buttons keep their
+    native state. Text and choice fields are written onto the page and the field is
+    removed: MuPDF draws field values with a font that has no Hebrew glyphs, so a
+    Hebrew value would come out blank."""
+    import fitz
+    import html as _html
+    done = 0
+    for pg in doc:
+        for w in list(pg.widgets() or []):
+            name = w.field_name
+            if name not in fields:
+                continue
+            v = fields[name]
+            t = w.field_type
+            if t == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+                on = v is True or str(v).lower() in _TRUE
+                w.field_value = w.on_state() if on else "Off"
+                w.update(); done += 1
+            elif t == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
+                on = str(v) == str(w.on_state())
+                if on:
+                    w.field_value = True
+                    w.update(); done += 1
+            elif t in (fitz.PDF_WIDGET_TYPE_TEXT, fitz.PDF_WIDGET_TYPE_COMBOBOX, fitz.PDF_WIDGET_TYPE_LISTBOX):
+                text = str(v).strip()
+                if not text:
+                    continue
+                r = fitz.Rect(w.rect)
+                fs = w.text_fontsize or 0
+                if not fs or fs > r.height:
+                    fs = max(6.0, min(11.0, r.height * 0.7))
+                multi = bool(w.field_flags & 4096)  # multiline text field
+                top = r.y0 + 1 if multi else r.y0 + max(0.0, (r.height - fs * 1.25) / 2)
+                box = fitz.Rect(r.x0 + 2, top, r.x1 - 2, max(r.y1, top + fs * 1.3))
+                pg.delete_widget(w)
+                _htmlbox(pg, box,
+                         f'<div dir="auto" style="font-size:{fs:.1f}px;line-height:1.2;color:#111">'
+                         f'{_html.escape(text, quote=False)}</div>', pg.rotation)
+                done += 1
+    return done
+
+
+def _draw_fill_item(pg, it: dict, img_bytes: bytes | None) -> None:
+    """One box from the editor; x/y/w/h are fractions of the page as the user sees it."""
+    import fitz
+    import html as _html
+    r = pg.rect
+    to_pdf = pg.derotation_matrix
+    turn = pg.rotation
+    x0, y0 = r.width * it["x"], r.height * it["y"]
+    x1, y1 = x0 + r.width * it["w"], y0 + r.height * it["h"]
+    rect = fitz.Rect(x0, y0, x1, y1)
+
+    def place(rc):
+        return (rc * to_pdf).normalize()
+
+    if it["type"] == "text":
+        # a little extra width so the text never wraps where the preview didn't
+        box = fitz.Rect(x0 - 1, y0, x1 + r.width * 0.02, y1 + it["size"])
+        _htmlbox(pg, place(box),
+                 f'<div dir="auto" style="font-size:{it["size"]:.1f}px;line-height:1.25;color:#111;white-space:pre">'
+                 f'{_html.escape(it["text"], quote=False)}</div>', turn)
+    elif it["type"] in ("check", "cross"):
+        s = min(rect.width, rect.height)
+        cx, cy = rect.x0 + rect.width / 2, rect.y0 + rect.height / 2
+        lw = max(0.8, s * 0.12)
+        if it["type"] == "check":
+            pts = [fitz.Point(cx - s * 0.38, cy + s * 0.02), fitz.Point(cx - s * 0.1, cy + s * 0.3),
+                   fitz.Point(cx + s * 0.4, cy - s * 0.32)]
+            pg.draw_polyline([p * to_pdf for p in pts], color=(0.05, 0.05, 0.05), width=lw,
+                             closePath=False, lineCap=1, lineJoin=1)
+        else:
+            d = s * 0.34
+            for a, b in (((cx - d, cy - d), (cx + d, cy + d)), ((cx - d, cy + d), (cx + d, cy - d))):
+                pg.draw_line(fitz.Point(*a) * to_pdf, fitz.Point(*b) * to_pdf, color=(0.05, 0.05, 0.05),
+                             width=lw, lineCap=1)
+    elif it["type"] == "sig":
+        if not img_bytes:
+            raise ValueError("no_signature")
+        try:
+            pg.insert_image(place(rect), stream=img_bytes, keep_proportion=True, overlay=True, rotate=turn)
+        except Exception:
+            raise ValueError("bad_image")
+
+
+@router.post("/fill", response_model=FileResult, summary="Fill in and sign a PDF form")
+@limiter.limit("20/hour")
+async def fill_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    items: str = Form(
+        default="[]",
+        description='JSON list of boxes: {"type": "text"|"check"|"cross"|"sig", "page": 1-based, '
+                    '"x", "y", "w", "h" as fractions of the page, "text" and "size" (pt) for text}',
+    ),
+    fields: str = Form(default="{}", description="JSON object: form field name -> value (true/false for checkboxes)"),
+    signature_image: UploadFile | None = File(default=None, description="Signature PNG, used by sig boxes"),
+    user: dict | None = Depends(get_optional_user),
+):
+    """Type text anywhere, tick boxes, add a signature, and fill the form's own fields."""
+    import fitz
+    from ..utils.errors import ApiError
+    t0 = time.time()
+    boxes, values = _parse_fill(items, fields)
+    filled_values = {k: v for k, v in values.items() if v is True or v is False or str(v).strip()}
+    if not boxes and not filled_values:
+        raise ApiError(400, "fill_empty", "Nothing was filled in. Type in the form or add text, then try again.")
+
+    data = await validate_upload(file, allowed_mimes=PDF_ONLY, is_pro=_is_pro(user))
+    img_bytes = None
+    if signature_image is not None:
+        img_bytes = await validate_upload(signature_image, allowed_mimes={"image/png", "image/jpeg"}, max_mb=2)
+    upload_meta = await StorageService.save_upload(data, file.filename or "upload.pdf")
+
+    def _fill(pdf_path: Path) -> Path:
+        from ..services.pdf_service import _temp_pdf
+        with fitz.open(pdf_path) as doc:
+            if filled_values:
+                _fill_fields(doc, filled_values)
+            for b in boxes:
+                _draw_fill_item(doc[min(b["page"], doc.page_count) - 1], b, img_bytes)
+            out = _temp_pdf("filled")
+            doc.save(out, deflate=True, garbage=1)
+        return out
+
+    try:
+        result_path = await asyncio.to_thread(_fill, upload_meta["path"])
+    except ValueError as e:
+        if str(e) == "no_signature":
+            raise ApiError(400, "fill_no_signature", "Add your signature before placing it on the page.")
+        raise ApiError(400, "bad_image", "The signature image could not be read.")
+    out_name = f"{Path(file.filename or 'filled').stem}_filled.pdf"
+    output_meta = await StorageService.save_output(result_path, out_name)
+    return make_file_response(
+        output_meta["file_id"], out_name, output_meta["download_url"],
+        output_meta["size"], t0,
+    )
+
+
 # ── Password Protection ────────────────────────────────────────────────────────
 
 @router.post("/protect", response_model=FileResult, summary="Password-protect a PDF")
