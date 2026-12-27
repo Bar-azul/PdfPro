@@ -330,10 +330,19 @@ def _draw_fill_item(pg, it: dict, img_bytes: bytes | None) -> None:
         return (rc * to_pdf).normalize()
 
     if it["type"] == "text":
-        # a little extra width so the text never wraps where the preview didn't
-        box = fitz.Rect(x0 - 1, y0, x1 + r.width * 0.02, y1 + it["size"])
+        # the text starts where the user put it (right edge for Hebrew, left for English);
+        # extra room goes on the far side, so a slightly wider font never moves the start
+        import re
+        strong = re.search(r"[A-Za-z\u00C0-\u024F\u0590-\u05FF\u0600-\u06FF]", it["text"])
+        rtl = bool(strong and strong.group(0) >= "\u0590")
+        extra = r.width * 0.15
+        pad = it["size"] * 0.15  # the editor's input has 0.15em padding
+        box = (fitz.Rect(x0 - extra, y0, x1 - pad, y1 + it["size"]) if rtl
+               else fitz.Rect(x0 + pad, y0, x1 + extra, y1 + it["size"]))
+        # alignment comes from dir alone: MuPDF flips an explicit text-align:right in RTL
         _htmlbox(pg, place(box),
-                 f'<div dir="auto" style="font-size:{it["size"]:.1f}px;line-height:1.25;color:#111;white-space:pre">'
+                 f'<div dir="{"rtl" if rtl else "ltr"}" style="font-size:{it["size"]:.1f}px;line-height:1.25;'
+                 f'color:#111;white-space:pre">'
                  f'{_html.escape(it["text"], quote=False)}</div>', turn)
     elif it["type"] in ("check", "cross"):
         s = min(rect.width, rect.height)
