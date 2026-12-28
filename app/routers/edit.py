@@ -257,7 +257,7 @@ def _parse_fill(items_raw: str, fields_raw: str) -> tuple[list[dict], dict]:
             assert 0.003 <= b["w"] <= 1 and 0.003 <= b["h"] <= 0.6
             if t == "text":
                 b["text"] = str(it.get("text", ""))[:2000]
-                b["size"] = min(max(float(it.get("size", 11)), 4), 72)
+                b["size"] = min(max(float(it.get("size", 11)), 4), 150)
                 if not b["text"].strip():
                     continue
             out.append(b)
