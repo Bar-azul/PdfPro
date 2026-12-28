@@ -421,6 +421,29 @@ async def fill_pdf(
     )
 
 
+@router.post("/detect-fields", summary="Find the places to fill in on a flat PDF form")
+@limiter.limit("40/hour")
+async def detect_fields(
+    request: Request,
+    file: UploadFile = File(...),
+    user: dict | None = Depends(get_optional_user),
+):
+    """For forms with no real fields: empty table cells, fill-in lines and tick boxes,
+    found from the drawing. The file is read once and deleted; nothing is kept."""
+    from ..services.form_detect import detect
+    t0 = time.time()
+    data = await validate_upload(file, allowed_mimes=PDF_ONLY, is_pro=_is_pro(user))
+    upload_meta = await StorageService.save_upload(data, file.filename or "upload.pdf")
+    try:
+        pages = await asyncio.to_thread(detect, upload_meta["path"])
+    finally:
+        try:
+            Path(upload_meta["path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    return {"pages": pages, "processing_ms": int((time.time() - t0) * 1000)}
+
+
 # ── Password Protection ────────────────────────────────────────────────────────
 
 @router.post("/protect", response_model=FileResult, summary="Password-protect a PDF")
